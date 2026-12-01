@@ -686,6 +686,51 @@ class HelperSecurity(unittest.TestCase):
                          "oldest goes first, but never the book being opened")
         self.assertTrue(os.path.isdir(os.path.join(self.cache, omlibria.COVER_DIR)))
 
+    def test_a_listing_over_the_ceiling_is_neither_kept_nor_sent(self):
+        """The listing is measured before it is written beside the book."""
+        make_epub(self.epub, {"OEBPS/ok.xhtml": "<p>x</p>"})
+        ceiling = omlibria.MAX_META_BYTES
+        omlibria.MAX_META_BYTES = 64
+        try:
+            result = self.prepare()
+        finally:
+            omlibria.MAX_META_BYTES = ceiling
+        self.assertIn("larger than Omlibria will read", result["error"])
+        dest = os.path.join(self.cache, omlibria.book_key(self.rel, self.epub))
+        self.assertFalse(os.path.exists(dest + omlibria.META_SUFFIX))
+        self.assertFalse([n for n in os.listdir(self.cache) if n.endswith(".part")])
+
+    def test_listings_and_leftovers_count_toward_the_cache_ceiling(self):
+        """A listing, an image folder or a partial file whose book is gone is
+        still the cache's, so it is counted and removed with the rest."""
+        keep = os.path.join(self.cache, "%016x" % 9)
+        os.makedirs(keep)
+        open(os.path.join(keep, ".extracted"), "w").close()
+        strays = []
+        for i, suffix in enumerate((omlibria.META_SUFFIX, omlibria.IMAGE_DIR_SUFFIX,
+                                    omlibria.META_SUFFIX + ".123.part")):
+            path = os.path.join(self.cache, "%016x%s" % (i, suffix))
+            if suffix == omlibria.IMAGE_DIR_SUFFIX:
+                os.makedirs(path)
+                path = os.path.join(path, "x.png")
+            with open(path, "wb") as f:
+                f.truncate(4000)
+            strays.append(path)
+        with open(keep + omlibria.META_SUFFIX, "wb") as f:
+            f.truncate(4000)
+        cover = os.path.join(self.cache, omlibria.COVER_DIR, "c.png")
+        os.makedirs(os.path.dirname(cover))
+        open(cover, "w").close()
+        ceiling = omlibria.MAX_BOOK_CACHE_BYTES
+        omlibria.MAX_BOOK_CACHE_BYTES = 5000
+        try:
+            omlibria.prune_books(self.cache, keep=keep)
+        finally:
+            omlibria.MAX_BOOK_CACHE_BYTES = ceiling
+        self.assertEqual([os.path.exists(p) for p in strays], [False, False, False])
+        self.assertTrue(os.path.exists(keep + omlibria.META_SUFFIX), "the open book stays")
+        self.assertTrue(os.path.exists(cover), "covers are not this ceiling's to prune")
+
     def test_looking_for_libraries_stops_in_a_huge_home(self):
         home = os.path.join(self.tmp, "home")
         for i in range(300):

@@ -139,8 +139,9 @@ omarchy-shell omlibria library "/path/to/Calibre Library"
 - `~/.local/state/omarchy/settings/omlibria.json`: library, last book,
   per-book position, font size, panel size, library layout.
 - `~/.cache/omarchy/omlibria/`: extracted EPUBs and sanitized cover copies,
-  safe to delete. Extracted books are capped at 2 GB in all (the books opened
-  longest ago are removed first) and covers at 256 MB.
+  safe to delete. Extracted books, with everything kept beside them, are capped
+  at 2 GB in all (the books opened longest ago are removed first) and covers
+  at 256 MB.
 
 ## Limits
 

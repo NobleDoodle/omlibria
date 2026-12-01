@@ -91,6 +91,10 @@ IMAGE_DIR_SUFFIX = ".images"
 # release is rebuilt instead of believed.
 META_SUFFIX = ".meta.json"
 META_VERSION = 4
+# A cached listing is at most this large. It is the same ceiling the reader
+# reads a response under, so a listing too large to keep is also one the
+# reader would never have accepted.
+MAX_META_BYTES = 16 * 1024 * 1024
 # Calibre's cover files come from the same untrusted library as metadata.db, so
 # they are sanitized before the shell decodes them, into a directory of this
 # reader's own. Books extract into <cache>/<hash>/ and write their sanitized
@@ -540,7 +544,7 @@ def cached_meta(meta_path, dest):
     """
     try:
         with open(meta_path) as f:
-            if os.fstat(f.fileno()).st_size > MAX_XML_BYTES:
+            if os.fstat(f.fileno()).st_size > MAX_META_BYTES:
                 return None
             meta = json.load(f)
     except (OSError, ValueError):
@@ -598,40 +602,68 @@ def tree_bytes(path):
     return total
 
 
+CACHE_ENTRY = re.compile(r"([0-9a-f]{16})(%s|%s)?(\.\d+\.part)?$" % (
+    re.escape(IMAGE_DIR_SUFFIX), re.escape(META_SUFFIX)))
+
+
+def entry_bytes(path):
+    """Bytes held at `path`: a file's size, or everything under a directory."""
+    try:
+        if os.path.islink(path):
+            return os.lstat(path).st_size
+        if os.path.isdir(path):
+            return tree_bytes(path)
+        return os.lstat(path).st_size
+    except OSError:
+        return 0
+
+
+def remove_entry(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def prune_books(cache_root, keep):
     """Remove the books opened longest ago until the cache is under its ceiling.
 
-    Each extracted book is a directory named by its hash, with its sanitized
-    images and its listing beside it. The marker file's time is when the book
-    was last opened. `keep` is the book being opened now and is never removed.
+    Everything this reader keeps for one book is named by the book's hash: the
+    extracted directory, its sanitized images, its listing, and any partial
+    file a stopped run left. All of it counts toward the ceiling and goes
+    together, including pieces whose book is already gone. The marker file's
+    time is when the book was last opened; `keep` is the book being opened now
+    and is never removed. Covers have a ceiling of their own.
     """
-    books = []
     try:
         names = os.listdir(cache_root)
     except OSError:
         return
+    books = {}
     for name in names:
-        path = os.path.join(cache_root, name)
-        if len(name) != 16 or not os.path.isdir(path) or os.path.islink(path):
+        m = CACHE_ENTRY.match(name)
+        if not m:
             continue
+        books.setdefault(m.group(1), []).append(os.path.join(cache_root, name))
+    ranked, total = [], 0
+    for key, paths in books.items():
         try:
-            opened = os.stat(os.path.join(path, ".extracted")).st_mtime
+            opened = os.stat(os.path.join(cache_root, key, ".extracted")).st_mtime
         except OSError:
-            opened = 0            # never finished: first to go
-        size = tree_bytes(path) + tree_bytes(path + IMAGE_DIR_SUFFIX)
-        books.append((opened, path, size))
-    total = sum(size for _, _, size in books)
-    for _, path, size in sorted(books):
+            opened = 0            # never finished, or already removed: first to go
+        size = sum(entry_bytes(p) for p in paths)
+        total += size
+        ranked.append((opened, os.path.join(cache_root, key), paths, size))
+    for _, path, paths, size in sorted(ranked):
         if total <= MAX_BOOK_CACHE_BYTES:
             break
         if path == keep:
             continue
-        shutil.rmtree(path, ignore_errors=True)
-        shutil.rmtree(path + IMAGE_DIR_SUFFIX, ignore_errors=True)
-        try:
-            os.unlink(path + META_SUFFIX)
-        except OSError:
-            pass
+        for p in paths:
+            remove_entry(p)
         total -= size
 
 
@@ -847,13 +879,26 @@ def prepare(library, rel, cache_root):
         item["title"] = item["title"][:MAX_TEXT]
     result = {"v": META_VERSION, "error": "", "dir": dest,
               "title": title[:MAX_TEXT], "spine": spine, "toc": toc}
+    payload = json.dumps(result)
+    # Measured before anything is written: a listing over the ceiling is
+    # neither kept beside the book nor sent to the reader.
+    if len(payload.encode("utf-8")) > MAX_META_BYTES:
+        try:
+            os.unlink(meta_path)
+        except OSError:
+            pass
+        out({"error": "This book's table of contents is larger than Omlibria will read."})
+        return
     try:
         partial = "%s.%d.part" % (meta_path, os.getpid())
         with open(partial, "w") as f:
-            json.dump(result, f)
+            f.write(payload)
         os.replace(partial, meta_path)
     except OSError:
         pass
+    # The listing just written is now part of the cache, so check the ceiling
+    # again with it counted.
+    prune_books(cache_root, keep=dest)
     out(result)
 
 
